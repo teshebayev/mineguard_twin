@@ -59,6 +59,13 @@ class MineSimulation:
         self.safety_events = 0
         self.truck_idle_time = 0.0
         self.current_tick = 0
+
+        # Energy breakdown (Кейс 11): по переделам, по машинам, по времени
+        self.stage_fuel = {"loading": 0.0, "haul": 0.0, "empty": 0.0,
+                           "unload": 0.0, "idle": 0.0, "stopped": 0.0}
+        self.stage_time_min = {k: 0.0 for k in self.stage_fuel}
+        self.truck_fuel = {}
+        self.fuel_timeline = []   # per tick: {"tick": int, "fuel_l": float}
         
         # 1. Translate our config to OpenMines format
         om_config = self._translate_config()
@@ -314,6 +321,7 @@ class MineSimulation:
             tick_data = self.ticks.get(119)
             
         updated_trucks = []
+        tick_fuel = 0.0
         for om_name, om_truck in tick_data["truck_states"].items():
             truck_id = self.truck_mapping.get(om_name)
             if not truck_id:
@@ -357,6 +365,10 @@ class MineSimulation:
                 else:
                     speed = 0.0
                     
+            # OpenMines reports parked-truck positions as numpy int64 scalars
+            # (np.array of the site's integer coords); sqlite3 binds those as
+            # BLOBs, which breaks float parsing on read. Force plain floats.
+            x, y = float(x), float(y)
             self.last_positions[truck_id] = [x, y]
             
             # Calculate energy/fuel
@@ -388,6 +400,14 @@ class MineSimulation:
             if energy_status in ["stopped", "loading", "unload", "idle"]:
                 self.idle_fuel += fuel
                 self.truck_idle_time += 1.0/60.0
+
+            # Per-stage / per-truck / per-tick accumulation (Кейс 11)
+            stage_key = {"moving_loaded": "haul", "moving_empty": "empty", "loading": "loading",
+                         "unload": "unload", "stopped": "stopped"}.get(energy_status, "idle")
+            self.stage_fuel[stage_key] += fuel
+            self.stage_time_min[stage_key] += 1.0
+            self.truck_fuel[truck_id] = self.truck_fuel.get(truck_id, 0.0) + fuel
+            tick_fuel += fuel
                 
             # Proximity-based route identification
             p_s1 = self.points["Shovel-01"]
@@ -417,6 +437,8 @@ class MineSimulation:
                 "fatigue_score": fatigue_score
             })
             
+        self.fuel_timeline.append({"tick": self.current_tick, "fuel_l": round(tick_fuel, 3)})
+
         # Proximity violations check
         violations = self.safety_layer.detect_dangerous_proximity(updated_trucks)
         self.safety_events += len(violations)

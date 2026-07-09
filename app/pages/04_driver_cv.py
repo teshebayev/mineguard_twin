@@ -85,9 +85,23 @@ if mode == "📹 Живой видеопоток браузера (Рекоме�
             <span style="font-size: 14px; color: #ccc;">Усталость (PERCLOS):</span>
             <span id="txtPerclos" style="font-family: monospace; font-weight: bold; font-size: 16px; color: #FF9800;">0.0%</span>
           </div>
-          
+
+          <div style="margin-bottom: 15px; display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-size: 14px; color: #ccc;">Моргания/мин:</span>
+            <span id="txtBlink" style="font-family: monospace; font-weight: bold; font-size: 16px;">0</span>
+          </div>
+
+          <div style="margin-bottom: 15px; display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-size: 14px; color: #ccc;">Нарушения (YOLO):</span>
+            <span id="txtViol" style="padding: 4px 8px; border-radius: 4px; background: #444; font-weight: bold; font-size: 12px;">—</span>
+          </div>
+
           <div id="alertBox" style="margin-top: 25px; padding: 12px; border-radius: 4px; display: none; text-align: center; font-weight: bold; font-size: 15px; animation: blinker 1.5s linear infinite;">
             🚨 ВОДИТЕЛЬ ЗАСЫПАЕТ!
+          </div>
+
+          <div id="microAlertBox" style="margin-top: 15px; padding: 12px; border-radius: 4px; display: none; text-align: center; font-weight: bold; font-size: 15px; background: #b71c1c; color: white; animation: blinker 0.8s linear infinite;">
+            🛑 МИКРОСОН — САМОСВАЛ ОСТАНОВЛЕН!
           </div>
           
           <div id="distractAlertBox" style="margin-top: 15px; padding: 12px; border-radius: 4px; display: none; text-align: center; font-weight: bold; font-size: 15px; background: #ff9800; color: white; animation: blinker 1.5s linear infinite;">
@@ -118,6 +132,10 @@ if mode == "📹 Живой видеопоток браузера (Рекоме�
       const distractAlertBox = document.getElementById('distractAlertBox');
       const btnCalibrate = document.getElementById('btnCalibrate');
       const alertBox = document.getElementById('alertBox');
+      const txtBlink = document.getElementById('txtBlink');
+      const txtViol = document.getElementById('txtViol');
+      const microAlertBox = document.getElementById('microAlertBox');
+      const violLabels = {phone: '📱 Телефон', cigarette: '🚬 Сигарета', seatbelt: '✅ Ремень'};
       
       let calibrateNext = false;
       
@@ -212,6 +230,22 @@ if mode == "📹 Живой видеопоток браузера (Рекоме�
                       } else {
                           alertBox.style.display = 'none';
                       }
+
+                      // Blink rate + microsleep (Кейс 12)
+                      txtBlink.innerText = data.blink_rate_per_min !== undefined ? data.blink_rate_per_min : 0;
+                      microAlertBox.style.display = data.microsleep ? 'block' : 'none';
+
+                      // YOLO in-cabin detections: phone / cigarette / seatbelt
+                      const dets = data.yolo_detections || [];
+                      const keys = [...new Set(dets.map(d => d.key))].filter(k => violLabels[k]);
+                      const hasBelt = keys.includes('seatbelt');
+                      const bad = keys.filter(k => k !== 'seatbelt');
+                      let parts = bad.map(k => violLabels[k]);
+                      if (!hasBelt && dets.length > 0) parts.push('⛔ Нет ремня');
+                      else if (hasBelt) parts.push('✅ Ремень');
+                      txtViol.innerText = parts.length ? parts.join(' ') : '—';
+                      txtViol.style.background = bad.length || (!hasBelt && dets.length > 0) ? '#f44336' : (parts.length ? '#4CAF50' : '#444');
+                      txtViol.style.color = 'white';
                       
                       // Reset calibration state
                       if (calibrateNext) {

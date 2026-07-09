@@ -78,6 +78,27 @@ def init_db():
     )
     """)
     
+    # 5. slope_history — time series of section risk for trend forecasting (Кейс 05:
+    # заблаговременное (часы-сутки) предупреждение о развитии деформаций)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS slope_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        section_id TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        risk_score INTEGER NOT NULL,
+        risk_level TEXT NOT NULL,
+        crack_score REAL DEFAULT 0.0,
+        rockfall_score REAL DEFAULT 0.0,
+        road_damage_score REAL DEFAULT 0.0,
+        dangerous_edge_score REAL DEFAULT 0.0,
+        wet_zone_score REAL DEFAULT 0.0,
+        change_detection_score REAL DEFAULT 0.0,
+        traffic_exposure_score REAL DEFAULT 0.0,
+        source TEXT DEFAULT 'analysis'
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_slope_history_section ON slope_history(section_id, ts)")
+
     # Pre-populate routes if empty
     cursor.execute("SELECT COUNT(*) FROM routes")
     if cursor.fetchone()[0] == 0:

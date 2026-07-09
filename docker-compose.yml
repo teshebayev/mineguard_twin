@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   backend:
     build: .
@@ -15,8 +13,25 @@ services:
       - PYTHONUNBUFFERED=1
 
   frontend:
-    build: .
+    build:
+      context: ./frontend-next
+      args:
+        # Baked into the client bundle at build time. The browser calls the
+        # backend directly, so this must be reachable from the host —
+        # Docker-internal hostnames like http://backend:8000 won't resolve.
+        NEXT_PUBLIC_BACKEND_URL: http://localhost:8000
     container_name: mineguard_frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+  # Legacy Streamlit UI (pages ported to frontend-next). Start it with:
+  #   docker compose --profile legacy up frontend-streamlit
+  frontend-streamlit:
+    profiles: ["legacy"]
+    build: .
+    container_name: mineguard_frontend_streamlit
     command: streamlit run app/main.py --server.port 8501 --server.address 0.0.0.0
     ports:
       - "8501:8501"

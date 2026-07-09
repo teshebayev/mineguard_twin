@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
 import os
 import sys
@@ -26,6 +26,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# In-cabin violation events -> risk level pushed to equipment_state (ТЗ §8.6, Кейс 12).
+# critical makes the next simulation tick force-stop the truck.
+DRIVER_VIOLATION_RISK = {
+    "driver_phone": "high",
+    "driver_no_belt": "high",
+    "driver_smoking": "medium",
+    "driver_microsleep": "critical",
+}
 
 # Global Simulation Control State
 sim_state = {
@@ -180,10 +189,16 @@ def create_event(event: EventCreate):
         # If high/critical, auto-block for baseline or recommend blocking
         if event.risk_level in ["high", "critical"]:
             cursor.execute("""
-            UPDATE routes 
-            SET status = 'blocked', blocked_reason = ? 
+            UPDATE routes
+            SET status = 'blocked', blocked_reason = ?
             WHERE route_id = ?
             """, (event.description, event.route_id))
+
+    # Side effects: in-cabin violations (phone/smoking/no belt/microsleep) raise truck risk
+    if event.event_type in DRIVER_VIOLATION_RISK and event.equipment_id:
+        cursor.execute("""
+        UPDATE equipment_state SET risk_level = ? WHERE equipment_id = ?
+        """, (DRIVER_VIOLATION_RISK[event.event_type], event.equipment_id))
 
     conn.commit()
     
@@ -314,48 +329,210 @@ def add_simulation_kpi(kpi: KPIResponse):
 
 # --- Slope and Road CV Endpoints ---
 
+from pydantic import BaseModel as _BaseModel
+
+class SlopeAnalyzeRequest(_BaseModel):
+    section_id: str
+    image: Optional[str] = None        # base64 (optionally data-url) frame from camera/edge node
+    save_reference: bool = False       # store this frame as the section's reference
+    use_reference: bool = True         # compare against the stored reference if present
+
+_SLOPE_COMPONENT_KEYS = ("crack_score", "rockfall_score", "road_damage_score",
+                         "dangerous_edge_score", "wet_zone_score",
+                         "change_detection_score", "traffic_exposure_score")
+
+def _insert_slope_history(section_id: str, risk_score: int, risk_level: str,
+                          components: Dict[str, float], source: str = "analysis",
+                          ts: str = None):
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute(f"""
+    INSERT INTO slope_history (section_id, ts, risk_score, risk_level,
+        {', '.join(_SLOPE_COMPONENT_KEYS)}, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (section_id, ts or datetime.now().isoformat(), int(risk_score), risk_level,
+          *(float(components.get(k, 0.0)) for k in _SLOPE_COMPONENT_KEYS), source))
+    conn.commit()
+    conn.close()
+
+
+def _slope_trend(rows: List[dict]) -> dict:
+    """Least-squares trend of risk_score over time -> hours until high/critical (Кейс 05)."""
+    if len(rows) < 3:
+        return {"status": "insufficient_data", "points": len(rows),
+                "slope_points_per_hour": 0.0, "hours_to_high": None, "hours_to_critical": None}
+    t0 = datetime.fromisoformat(rows[0]["ts"])
+    xs = [(datetime.fromisoformat(r["ts"]) - t0).total_seconds() / 3600.0 for r in rows]
+    ys = [float(r["risk_score"]) for r in rows]
+    n = len(xs)
+    mean_x, mean_y = sum(xs) / n, sum(ys) / n
+    denom = sum((x - mean_x) ** 2 for x in xs)
+    slope = 0.0 if denom < 1e-9 else sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / denom
+    # fitted value at the newest point is more robust than the raw last sample
+    fitted_now = mean_y + slope * (xs[-1] - mean_x)
+
+    def eta(threshold: float):
+        if fitted_now >= threshold:
+            return 0.0
+        if slope <= 0.05:  # flat or improving -> no meaningful forecast
+            return None
+        return round((threshold - fitted_now) / slope, 1)
+
+    status = "растет" if slope > 0.5 else ("снижается" if slope < -0.5 else "стабилен")
+    return {
+        "status": status,
+        "points": n,
+        "slope_points_per_hour": round(slope, 2),
+        "current_score": round(fitted_now, 1),
+        "hours_to_high": eta(60),
+        "hours_to_critical": eta(80),
+    }
+
+
+class SlopeHistoryRecord(_BaseModel):
+    section_id: str
+    risk_score: int
+    risk_level: str
+    components: Dict[str, float] = {}
+    source: str = "analysis"
+
+
+@app.post("/api/slope/history")
+def record_slope_history(payload: SlopeHistoryRecord):
+    """Record one risk measurement into the section's time series (used by page 03)."""
+    _insert_slope_history(payload.section_id, payload.risk_score, payload.risk_level,
+                          payload.components, source=payload.source)
+    return {"status": "recorded", "section_id": payload.section_id}
+
+
+@app.get("/api/slope/history")
+def get_slope_history(section_id: str, hours: float = 240.0, limit: int = 1000):
+    """Time series + trend forecast: заблаговременное (часы-сутки) предупреждение (Кейс 05)."""
+    cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+    SELECT * FROM slope_history WHERE section_id = ? AND ts >= ?
+    ORDER BY ts ASC LIMIT ?
+    """, (section_id, cutoff, limit))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return {"section_id": section_id, "history": rows, "trend": _slope_trend(rows)}
+
+
+@app.post("/api/slope/history/demo_seed")
+def seed_slope_history(section_id: str, hours: int = 72):
+    """Synthetic 'developing deformation' series for the jury demo (marked source='demo'):
+    slow quadratic growth of crack/change components over the last N hours."""
+    import random as _random
+    from cv_slope.risk_score import risk_level_for
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM slope_history WHERE section_id = ? AND source = 'demo'", (section_id,))
+    conn.commit()
+    conn.close()
+
+    now = datetime.now()
+    for i in range(hours):
+        progress = i / max(hours - 1, 1)
+        score = max(0, min(100, int(12 + 46 * progress ** 2 + _random.uniform(-4, 4))))
+        components = {
+            "crack_score": round(min(1.0, 0.10 + 0.65 * progress ** 2), 3),
+            "change_detection_score": round(min(1.0, 0.05 + 0.55 * progress), 3),
+            "rockfall_score": round(min(1.0, 0.05 + 0.30 * progress ** 3), 3),
+            "traffic_exposure_score": round(_random.uniform(0.1, 0.4), 3),
+        }
+        _insert_slope_history(section_id, score, risk_level_for(score), components,
+                              source="demo", ts=(now - timedelta(hours=hours - i)).isoformat())
+    return get_slope_history(section_id, hours=hours + 1)
+
+
+def _traffic_exposure_for_route(route_id: str) -> float:
+    """Share of the fleet currently assigned to this route (digital twin -> CV scoring)."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT COUNT(*) FROM equipment_state")
+    total = cursor.fetchone()[0] or 1
+    cursor.execute("SELECT COUNT(*) FROM equipment_state WHERE current_route = ?", (route_id,))
+    on_route = cursor.fetchone()[0]
+    conn.close()
+    return on_route / total
+
 @app.post("/api/slope/analyze")
-def analyze_slope(section_id: str, image_url: Optional[str] = None):
-    # Simulated CV slope inspection endpoint
-    # Calculates a risk score and fires an event if risk > 30
-    import random
-    
-    # Mocking different levels of risk based on random chance or section
-    risk_score = random.randint(10, 95)
-    risk_level = "low"
-    if risk_score > 80:
-        risk_level = "critical"
-    elif risk_score > 60:
-        risk_level = "high"
-    elif risk_score > 30:
-        risk_level = "medium"
-        
-    detected_objects = []
-    if risk_score > 30:
-        if random.choice([True, False]): detected_objects.append("crack")
-        if random.choice([True, False]): detected_objects.append("rockfall")
-        if not detected_objects: detected_objects.append("road_damage")
-        
-    description = f"Slope CV inspection for section {section_id}. Detected: {', '.join(detected_objects) if detected_objects else 'no anomalies'}."
-    recommendation = "Block route and inspect section" if risk_level in ["high", "critical"] else "Routine monitoring"
-    
-    # Map section to Route ID for demo simplicity
-    route_id = "ROUTE-02" if "NORTH" in section_id.upper() or "02" in section_id else "ROUTE-01"
-    
-    event_data = EventCreate(
-        source_module="slope_cv",
-        event_type="slope_anomaly",
-        risk_level=risk_level,
-        risk_score=risk_score,
-        route_id=route_id,
-        section_id=section_id,
-        description=description,
-        recommendation=recommendation,
-        evidence_path=f"data/evidence/slope_{section_id.lower()}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+def analyze_slope(payload: SlopeAnalyzeRequest):
+    """Real deterministic CV inspection of a slope/road frame (see cv_slope/detect_slope.py)."""
+    from cv_slope.detect_slope import (
+        SlopeCVMonitor, route_for_section, reference_path, save_reference
     )
-    
-    event_res = create_event(event_data)
-    return event_res
+
+    if not payload.image:
+        raise HTTPException(status_code=400, detail="image (base64) is required")
+
+    img_data = payload.image.split(",")[1] if "," in payload.image else payload.image
+    try:
+        frame = cv2.imdecode(np.frombuffer(base64.b64decode(img_data), np.uint8), cv2.IMREAD_COLOR)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Decode error: {e}")
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Frame is empty")
+
+    section_id = payload.section_id
+    route_id = route_for_section(section_id)
+
+    if payload.save_reference:
+        path = save_reference(section_id, frame)
+        return {"status": "reference_saved", "section_id": section_id, "reference_path": path}
+
+    reference = reference_path(section_id) if payload.use_reference and os.path.exists(reference_path(section_id)) else None
+    monitor = SlopeCVMonitor()
+    result = monitor.analyze_image(frame, reference=reference,
+                                   traffic_exposure=_traffic_exposure_for_route(route_id))
+
+    # Time series for trend forecasting (Кейс 05)
+    _insert_slope_history(section_id, result["risk_score"], result["risk_level"],
+                          result["components"], source="api")
+
+    # Save a real evidence frame
+    evidence_rel = os.path.join("data", "evidence",
+                                f"slope_{section_id.lower()}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+    evidence_abs = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), evidence_rel)
+    os.makedirs(os.path.dirname(evidence_abs), exist_ok=True)
+    cv2.imwrite(evidence_abs, result["annotated_image"])
+
+    detected = sorted({d["class"] for d in result["detections"]})
+    description = (f"Slope CV inspection for section {section_id}. "
+                   f"Detected: {', '.join(detected) if detected else 'no anomalies'}.")
+    recommendation = ("Block route and inspect section"
+                      if result["risk_level"] in ["high", "critical"] else "Routine monitoring")
+
+    event_res = None
+    if result["risk_level"] != "low":
+        event_res = create_event(EventCreate(
+            source_module="slope_cv",
+            event_type="slope_anomaly",
+            risk_level=result["risk_level"],
+            risk_score=result["risk_score"],
+            route_id=route_id,
+            section_id=section_id,
+            description=description,
+            recommendation=recommendation,
+            evidence_path=evidence_rel,
+        ))
+
+    _, buf = cv2.imencode(".jpg", result["annotated_image"])
+    return {
+        "section_id": section_id,
+        "route_id": route_id,
+        "risk_score": result["risk_score"],
+        "risk_level": result["risk_level"],
+        "components": result["components"],
+        "detections": result["detections"],
+        "used_reference": reference is not None,
+        "evidence_path": evidence_rel,
+        "annotated_image": "data:image/jpeg;base64," + base64.b64encode(buf).decode(),
+        "event": event_res,
+    }
 
 # --- Driver CV Endpoints ---
 
@@ -497,6 +674,22 @@ import numpy as np
 live_sessions = {}
 landmarker_instance = None
 
+# YOLO in-cabin violation detector (phone/cigarette/seatbelt) — Кейс 12, ТЗ §8.6.
+# Loads cv_driver/models/driver_dms.pt once; silently disabled if weights are missing.
+_violation_detector = {"inst": None, "tried": False}
+VIOLATION_LABELS = {"phone": "телефон в руках", "cigarette": "курение в кабине",
+                    "no_seatbelt": "ремень не пристегнут"}
+
+def get_violation_detector():
+    if not _violation_detector["tried"]:
+        _violation_detector["tried"] = True
+        try:
+            from cv_driver.violation_detector import DriverViolationDetector
+            _violation_detector["inst"] = DriverViolationDetector()
+        except Exception as e:
+            print(f"[violation] init failed: {e}")
+    return _violation_detector["inst"]
+
 def get_backend_landmarker():
     global landmarker_instance
     if landmarker_instance is None:
@@ -579,7 +772,10 @@ def stream_driver_frame(payload: dict):
             "distraction_triggered": False,
             "distraction_frames": 0,
             "yaw_base": 1.0,
-            "pitch_base": 1.0
+            "pitch_base": 1.0,
+            "blink_times": [],          # timestamps of completed blinks (rolling 60 s)
+            "closed_since": None,       # when smoothed eye state turned CLOSED
+            "microsleep_triggered": False
         }
     session = live_sessions[equipment_id]
     
@@ -604,6 +800,11 @@ def stream_driver_frame(payload: dict):
     is_yawning = False
     is_distracted = False
     gaze_label = "AHEAD"
+    microsleep = False
+    microsleep_duration = 0.0
+    session.setdefault("blink_times", [])
+    session.setdefault("closed_since", None)
+    session.setdefault("microsleep_triggered", False)
     
     if result.face_landmarks:
         face_landmarks = result.face_landmarks[0]
@@ -638,6 +839,49 @@ def stream_driver_frame(payload: dict):
         if len(session["perclos_window"]) > 80:
             session["perclos_window"].pop(0)
         perclos = (sum(session["perclos_window"]) / len(session["perclos_window"])) * 100.0
+
+        # --- Blink rate + microsleep timer (Кейс 12: частота моргания, микросон) ---
+        now_ts = time.time()
+        if is_closed:
+            if session["closed_since"] is None:
+                session["closed_since"] = now_ts
+            microsleep_duration = now_ts - session["closed_since"]
+            if microsleep_duration >= 1.5:
+                microsleep = True
+                if not session["microsleep_triggered"]:
+                    session["microsleep_triggered"] = True
+                    try:
+                        conn = get_connection()
+                        cursor = conn.cursor()
+                        event_id = f"EVT-{uuid.uuid4().hex[:6].upper()}"
+                        cursor.execute(
+                            """
+                            INSERT INTO events (
+                                event_id, event_time, source_module, event_type, risk_level, risk_score,
+                                equipment_id, driver_id, description, recommendation, status
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (event_id, datetime.now().isoformat(), "driver_monitoring", "driver_microsleep",
+                             "critical", 95, equipment_id, f"DRIVER-{equipment_id[-2:]}",
+                             f"МИКРОСОН: глаза закрыты {microsleep_duration:.1f} с",
+                             "Экстренная остановка самосвала, замена водителя", "active")
+                        )
+                        cursor.execute(
+                            "UPDATE equipment_state SET risk_level = 'critical', fatigue_score = 95 WHERE equipment_id = ?",
+                            (equipment_id,)
+                        )
+                        conn.commit()
+                        conn.close()
+                    except Exception as e:
+                        print("Error logging microsleep event to DB:", e)
+        else:
+            if session["closed_since"] is not None:
+                closed_dur = now_ts - session["closed_since"]
+                if closed_dur < 0.7:  # short closure = a completed blink
+                    session["blink_times"].append(now_ts)
+                session["closed_since"] = None
+            session["microsleep_triggered"] = False
+        session["blink_times"] = [t for t in session["blink_times"] if now_ts - t <= 60.0]
 
         # Gaze tracking (distraction detection)
         p_nose = np.array([face_landmarks[1].x, face_landmarks[1].y])
@@ -770,7 +1014,46 @@ def stream_driver_frame(payload: dict):
             lm = face_landmarks[idx]
             cx, cy = int(lm.x * w), int(lm.y * h)
             cv2.circle(frame, (cx, cy), 3, (255, 0, 0), -1)
-            
+
+    # --- YOLO in-cabin violations: телефон / сигарета / ремень (Кейс 12, ТЗ §8.6) ---
+    yolo_detections = []
+    violations_fired = []
+    vdet = get_violation_detector()
+    if vdet is not None and vdet.model is not None:
+        try:
+            dets, _ = vdet.detect(frame)
+            yolo_detections = [{"key": d["key"], "conf": round(d["conf"], 2)} for d in dets]
+            for d in dets:
+                x1, y1, x2, y2 = d["bbox"]
+                color = (0, 0, 255) if d["key"] in ("phone", "cigarette") else (0, 200, 0)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(frame, f"{d['raw']} {d['conf']:.2f}", (x1, max(15, y1 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+            # temporal debouncing -> event only after sustained detection + cooldown
+            for violation in vdet.update(equipment_id, dets):
+                violations_fired.append(violation)
+                from cv_driver.violation_detector import VIOLATION_RULES
+                event_type, v_risk, v_score, recommendation = VIOLATION_RULES[violation]
+                evidence_rel = os.path.join(
+                    "data", "evidence",
+                    f"driver_{equipment_id.lower()}_{violation}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+                evidence_abs = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), evidence_rel)
+                os.makedirs(os.path.dirname(evidence_abs), exist_ok=True)
+                cv2.imwrite(evidence_abs, frame)
+                create_event(EventCreate(
+                    source_module="driver_cv",
+                    event_type=event_type,
+                    risk_level=v_risk,
+                    risk_score=v_score,
+                    equipment_id=equipment_id,
+                    driver_id=f"DRIVER-{equipment_id[-2:]}",
+                    description=f"Нарушение в кабине {equipment_id}: {VIOLATION_LABELS.get(violation, violation)}",
+                    recommendation=recommendation,
+                    evidence_path=evidence_rel,
+                ))
+        except Exception as e:
+            print("[violation] stream inference error:", e)
+
     try:
         _, buffer = cv2.imencode('.jpg', frame)
         encoded_image = base64.b64encode(buffer).decode('utf-8')
@@ -792,7 +1075,12 @@ def stream_driver_frame(payload: dict):
         "threshold_closed": session["ear_open"] * 0.74,
         "fatigue_triggered": session["fatigue_triggered"],
         "is_distracted": is_distracted,
-        "gaze_label": gaze_label
+        "gaze_label": gaze_label,
+        "blink_rate_per_min": len(session["blink_times"]),
+        "microsleep": microsleep,
+        "microsleep_duration": round(microsleep_duration, 2),
+        "yolo_detections": yolo_detections,
+        "violations_fired": violations_fired
     }
 
 from pydantic import BaseModel
@@ -946,6 +1234,59 @@ def get_recommendations():
         })
         
     return recs
+
+@app.get("/api/energy/summary")
+def get_energy_summary():
+    """Кейс 11: расход по производственным переделам, по машинам, пиковые нагрузки
+    и аномалии перерасхода. Читает накопители живой симуляции (runner.sim)."""
+    sim = runner.sim
+    if not sim:
+        return {"available": False, "reason": "Симуляция еще не запускалась — стартуйте ее на странице Simulation"}
+
+    total_fuel = sim.total_fuel
+    timeline = sim.fuel_timeline
+    truck_fuel = {k: round(v, 2) for k, v in sim.truck_fuel.items()}
+
+    # Peak loads: ticks noticeably above mean consumption
+    peaks = []
+    if len(timeline) >= 10:
+        vals = [t["fuel_l"] for t in timeline]
+        mean = sum(vals) / len(vals)
+        std = (sum((v - mean) ** 2 for v in vals) / len(vals)) ** 0.5
+        thr = mean + 1.5 * std
+        peaks = [t for t in timeline if t["fuel_l"] > thr]
+
+    # Over-consumption anomalies: truck burning >15% above fleet mean
+    anomalies = []
+    if truck_fuel:
+        fleet_mean = sum(truck_fuel.values()) / len(truck_fuel)
+        for tid, f in sorted(truck_fuel.items()):
+            if fleet_mean > 0 and f > fleet_mean * 1.15:
+                anomalies.append({
+                    "equipment_id": tid,
+                    "fuel_l": f,
+                    "pct_above_mean": round((f / fleet_mean - 1) * 100, 1),
+                    "recommendation": f"Проверить стиль вождения и маршрут {tid}: расход на "
+                                      f"{round((f / fleet_mean - 1) * 100)}% выше среднего по парку"
+                })
+
+    return {
+        "available": True,
+        "tick": sim.current_tick,
+        "total_fuel_l": round(total_fuel, 2),
+        "idle_fuel_l": round(sim.idle_fuel, 2),
+        "idle_share_pct": round(sim.idle_fuel / total_fuel * 100, 1) if total_fuel > 0 else 0.0,
+        "energy_kwh": round(sim.energy_layer.fuel_to_energy_kwh(total_fuel), 1),
+        "co2_kg": round(total_fuel * 2.68, 1),  # ~2.68 kg CO2 per liter of diesel
+        "produced_tons": round(sim.produced_tons, 1),
+        "fuel_per_ton": round(total_fuel / sim.produced_tons, 3) if sim.produced_tons > 0 else None,
+        "stage_fuel_l": {k: round(v, 2) for k, v in sim.stage_fuel.items()},
+        "stage_time_min": {k: round(v, 1) for k, v in sim.stage_time_min.items()},
+        "truck_fuel_l": truck_fuel,
+        "timeline": timeline,
+        "peaks": peaks,
+        "anomalies": anomalies,
+    }
 
 @app.get("/api/predictive_risks")
 def get_predictive_risks():
